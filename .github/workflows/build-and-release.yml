@@ -51,6 +51,7 @@ jobs:
     needs: setup-tags
     if: needs.setup-tags.outputs.tags != '[]'
     runs-on: ubuntu-24.04
+    timeout-minutes: 60                         # normal run ~4 min; TCG smoke-test fallback ~25 min
     strategy:
       fail-fast: false
       matrix:
@@ -67,12 +68,25 @@ jobs:
 
     steps:
       - name: Install Dependencies
+        # apt on hosted runners occasionally stalls (slow mirror, dpkg lock): bound every apt call
+        # and retry, instead of hanging until the 6 h job limit.
+        timeout-minutes: 15
         run: |
-          sudo apt-get update
-          sudo apt-get install -y e2fsprogs xz-utils mtools cpio xorriso
+          PKGS="e2fsprogs xz-utils mtools cpio xorriso"
           if [ "$SMOKE_TEST" = "true" ]; then
-            sudo apt-get install -y qemu-system-x86 ovmf
+            PKGS="$PKGS qemu-system-x86 ovmf"
           fi
+          # no man page indexing (slow dpkg trigger); no Recommends (qemu would pull GTK/SDL/SPICE)
+          sudo rm -f /var/lib/man-db/auto-update
+          APT="sudo timeout 240 apt-get -q -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o DPkg::Lock::Timeout=60"
+          for i in 1 2 3; do
+            if $APT update && $APT install -y --no-install-recommends $PKGS; then
+              exit 0
+            fi
+            echo "::warning::apt-get attempt $i failed or timed out, retrying"
+            sleep 15
+          done
+          echo "::error::apt-get failed 3 times"; exit 1
 
       - name: Check Tag
         run: |
