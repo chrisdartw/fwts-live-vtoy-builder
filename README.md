@@ -1,5 +1,10 @@
 # fwts-live-vtoy-builder
 
+[![Weekly monitor](https://img.shields.io/github/actions/workflow/status/chrisdartw/fwts-live-vtoy-builder/monitor-fwts-live-tags.yml?event=schedule&label=weekly%20monitor)](https://github.com/chrisdartw/fwts-live-vtoy-builder/actions/workflows/monitor-fwts-live-tags.yml?query=event%3Aschedule)
+[![Build and Release](https://img.shields.io/github/actions/workflow/status/chrisdartw/fwts-live-vtoy-builder/build-and-release.yml?label=build%20and%20release)](https://github.com/chrisdartw/fwts-live-vtoy-builder/actions/workflows/build-and-release.yml)
+[![Latest release](https://img.shields.io/github/v/release/chrisdartw/fwts-live-vtoy-builder?label=latest%20release&display_name=tag)](https://github.com/chrisdartw/fwts-live-vtoy-builder/releases/latest)
+[![Upstream fwts-live](https://img.shields.io/github/v/release/fwts/fwts-live?label=upstream%20fwts-live&display_name=tag)](https://github.com/fwts/fwts-live/releases/latest)
+
 GitHub Actions that turn the official [fwts-live](https://github.com/fwts/fwts-live) (Firmware Test Suite live image) releases into **Ventoy-bootable `.img.vtoy` images**, smoke-test them in QEMU, and publish them as GitHub Releases.
 
 ## Why
@@ -91,4 +96,3 @@ The serial logs are uploaded as a workflow artifact. QEMU cannot emulate Ventoy 
 
 - [fwts-live](https://github.com/fwts/fwts-live) / [fwts](https://github.com/fwts/fwts) by Canonical: the images are their releases with a modified ESP.
 - [Ventoy](https://github.com/ventoy/Ventoy) and [vtoyboot](https://github.com/ventoy/vtoyboot) by longpanda (GPLv3): the vtoyboot hook and tools are taken unmodified from the vtoyboot 1.0.36 release ISO, apart from two shell compatibility fixes in the hook.
-
