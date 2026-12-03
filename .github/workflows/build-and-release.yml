@@ -1,0 +1,438 @@
+name: Build and Release fwts-live Ventoy images
+# Force all JavaScript actions to run on Node.js 24 (temporary measure until all actions support it)
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+on:
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: 'Comma-separated fwts-live tags, 26.07.00 or later (e.g., 26.09.00-x86_64,26.11.00-x86_64)'
+        required: true
+        default: '26.11.00-x86_64'
+      smoke_test:
+        description: 'Boot each image in QEMU and check serial autologin before releasing'
+        type: boolean
+        default: true
+
+  workflow_call:
+    inputs:
+      tags:
+        description: 'A single fwts-live tag to process'
+        required: true
+        type: string
+      smoke_test:
+        type: boolean
+        default: true
+
+jobs:
+  # Job 1: Prepare the list of tags to process.
+  setup-tags:
+    name: 1. Prepare Tags
+    runs-on: ubuntu-24.04
+    outputs:
+      tags: ${{ steps.set-tags.outputs.tags }}
+    steps:
+      - name: Parse Tags for Matrix
+        id: set-tags
+        env:
+          TAGS_INPUT: ${{ inputs.tags }}
+        run: |
+          echo "Processing tags: ${TAGS_INPUT}"
+          tags_json=$(echo "${TAGS_INPUT}" | jq -R -c 'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
+          echo "tags=${tags_json}" >> "$GITHUB_OUTPUT"
+
+  # Job 2: Build, smoke-test and compress the .img.vtoy for each tag.
+  build:
+    name: 2. Build & Test (${{ matrix.tag }})
+    needs: setup-tags
+    if: needs.setup-tags.outputs.tags != '[]'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJson(needs.setup-tags.outputs.tags) }}
+    env:
+      TAG: ${{ matrix.tag }}
+      SMOKE_TEST: ${{ inputs.smoke_test }}
+      VTOYBOOT_VER: '1.0.36'
+      # sha256 of https://github.com/ventoy/vtoyboot/releases/download/v1.0.36/vtoyboot-1.0.36.iso
+      VTOYBOOT_ISO_SHA256: e0fd493014b57f2c72c7b1b45c53b3e7cd3b746fedee5a9f20b057811168267e
+      # kernel console= arguments for the first boot entry
+      KERNEL_CONSOLE: 'console=ttyS0,115200n8 console=tty0'
+      MTOOLS_SKIP_CHECK: '1'
+
+    steps:
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y e2fsprogs xz-utils mtools cpio xorriso
+          if [ "$SMOKE_TEST" = "true" ]; then
+            sudo apt-get install -y qemu-system-x86 ovmf
+          fi
+
+      - name: Check Tag
+        run: |
+          # 26.07.00+ uses dracut; older images use initramfs-tools and boot from the plain .img with Ventoy
+          if ! [[ "$TAG" =~ ^([0-9]{2})\.([0-9]{2})\.([0-9]{2})-x86_64$ ]]; then
+            echo "::error::bad tag '$TAG' (expected e.g. 26.11.00-x86_64)"; exit 1
+          fi
+          if (( 10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]} < 2607 )); then
+            echo "::error::$TAG is older than 26.07.00 (initramfs-tools): boot the plain .img with Ventoy instead"; exit 1
+          fi
+
+      - name: Download and Verify fwts-live
+        run: |
+          mkdir -p work
+          IMG="fwts-live-$TAG.img"
+          if [ ! -f "work/$IMG.xz" ]; then
+            curl -fL --retry 3 -o "work/$IMG.xz" "https://github.com/fwts/fwts-live/releases/download/$TAG/$IMG.xz"
+          fi
+          EXPECTED=$(curl -fsSL --retry 3 https://raw.githubusercontent.com/fwts/fwts-live/master/SHA256SUM.txt |
+                     awk -v f="$IMG.xz" '$2 == f { print $1 }')
+          if [ -z "$EXPECTED" ]; then
+            echo "::error::$IMG.xz is not listed in fwts-live SHA256SUM.txt"; exit 1
+          fi
+          echo "$EXPECTED  work/$IMG.xz" | sha256sum -c -
+          xz -dc "work/$IMG.xz" > "work/$IMG"
+          rm "work/$IMG.xz"
+
+      - name: Download and Verify vtoyboot
+        run: |
+          # the vtoyboot GitHub repo has no tools/ binaries: they are only in the release ISO
+          ISO="vtoyboot-$VTOYBOOT_VER.iso"
+          curl -fL --retry 3 -o "work/$ISO" "https://github.com/ventoy/vtoyboot/releases/download/v$VTOYBOOT_VER/$ISO"
+          echo "$VTOYBOOT_ISO_SHA256  work/$ISO" | sha256sum -c -
+          xorriso -osirrox on -indev "work/$ISO" -extract "/vtoyboot-$VTOYBOOT_VER.tar.gz" work/vtoyboot.tar.gz
+          tar xzf work/vtoyboot.tar.gz -C work
+          ls "work/vtoyboot-$VTOYBOOT_VER/distros/dracut" "work/vtoyboot-$VTOYBOOT_VER/tools"
+
+      - name: Build .img.vtoy
+        # Emulates vtoyboot's dracut module without chroot / dracut -f:
+        #  - an extra initrd (newc cpio) with the vtoyboot settled hook + tools goes on the ESP
+        #  - the image's own grub.cfg loads it right after the stock initrd
+        # Only the ESP changes; the rest of the image is byte-identical to the official release.
+        working-directory: work
+        run: |
+          IMG="fwts-live-$TAG.img"
+          OUT="$IMG.vtoy"
+          VB="vtoyboot-$VTOYBOOT_VER"
+
+          echo "::group::Partition layout"
+          sfdisk -J "$IMG" | jq -r '.partitiontable.partitions[] | "\(.node) start=\(.start) size=\(.size) \(.name)"'
+          part() { sfdisk -J "$IMG" | jq -r --arg n "$IMG$1" '.partitiontable.partitions[] | select(.node == $n) | "\(.start) \(.size)"'; }
+          read -r ESP_S ESP_N < <(part 2)
+          read -r RES_S RES_N < <(part 3)
+          read -r ROOT_S ROOT_N < <(part 4)
+          label() { blkid -p -o value -s LABEL -O $(( $1 * 512 )) "$IMG"; }
+          for want in "$ESP_S system-boot" "$RES_S fwts-result" "$ROOT_S writable"; do
+            set -- $want
+            got=$(label "$1")
+            echo "offset $1: $got"
+            [ "$got" = "$2" ] || { echo "::error::unexpected partition layout: expected label $2, got '$got'"; exit 1; }
+          done
+          echo "::endgroup::"
+
+          echo "::group::Extra initrd (vtoyrd.img)"
+          rm -rf rd
+          H=rd/var/lib/dracut/hooks                       # dracut 110+: hookdir=/var/lib/dracut/hooks
+          mkdir -p "$H/initqueue/settled" "$H/pre-pivot" rd/usr/bin rd/usr/lib/vtoy/bin
+
+          # vtoyboot settled hook. It is sourced by /bin/sh (dash in 26.07/26.09, busybox in 26.11+):
+          #  - dash has no `let`
+          #  - awk/head: missing in 26.07/26.09 initrds, present (busybox) in 26.11+.
+          #    awk: mawk in a private dir appended to PATH, so an initrd's own awk is never overwritten.
+          #    head: a shell function, only when the initrd has none. (The 26.07/26.09 initrd has uutils,
+          #    but its multicall binary refuses to run through a symlink under another name, and the
+          #    initrd root is read-only at runtime, so no hardlink either.) The hook only runs `head -n1 FILE`.
+          SETTLED="$VB/distros/dracut/ventoy-settled.sh"
+          grep -q 'let loop+=1' "$SETTLED" || { echo "::error::unexpected ventoy-settled.sh"; exit 1; }
+          {
+            cat <<'PRE'
+          # added by fwts-live-vtoy-builder: fallbacks for initrds without awk/head
+          case ":$PATH:" in *:/usr/lib/vtoy/bin:*) ;; *) PATH="$PATH:/usr/lib/vtoy/bin" ;; esac
+          if ! command -v head >/dev/null 2>&1; then
+              head() {
+                  case "$1" in -n) _n=$2; shift 2 ;; -n*) _n=${1#-n}; shift ;; *) _n=10 ;; esac
+                  awk -v n="$_n" 'NR > n { exit } { print }' "$@"
+              }
+          fi
+          PRE
+            sed 's/let loop+=1/loop=$((loop+1))/' "$SETTLED"
+          } > "$H/initqueue/settled/99-ventoy-settled.sh"
+          install -m 755 "$VB/tools/vtoydump64"  rd/usr/bin/vtoydump
+          install -m 755 "$VB/tools/vtoypartx64" rd/usr/bin/vtoypartx
+          install -m 755 "$VB/tools/vtoytool_64" rd/usr/bin/vtoytool
+          # awk fallback: mawk from the image's rootfs (needs only libc/libm, both in the initrd)
+          debugfs -R "dump /usr/bin/mawk rd/usr/lib/vtoy/bin/awk" "$IMG?offset=$(( ROOT_S * 512 ))"
+          [ -s rd/usr/lib/vtoy/bin/awk ] || { echo "::error::cannot extract mawk from the rootfs"; exit 1; }
+          chmod 755 rd/usr/lib/vtoy/bin/awk                # debugfs dump does not keep the mode
+
+          # pre-pivot hook: write a udev rule + serial-getty drop-in into /run, which survives
+          # switch-root, so the real system gets a root shell on every serial port (rootfs untouched).
+          #  - every ttyS with real UART hardware (type != 0), whatever number the BIOS UART mode gives it
+          #  - no --keep-baud (non-console ports would stay at 9600); autologin root, because every
+          #    fwts-live account is locked (root:*), so a login prompt alone is useless
+          cat > "$H/pre-pivot/90-serial-getty.sh" <<'HOOK'
+          # added by fwts-live-vtoy-builder: root shell on every serial port
+          mkdir -p /run/udev/rules.d /run/systemd/system/serial-getty@.service.d
+          cat > /run/udev/rules.d/90-serial-getty.rules <<'EOF'
+          SUBSYSTEM=="tty", KERNEL=="ttyS[0-9]*", ATTR{type}!="0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="serial-getty@%k.service"
+          EOF
+          cat > /run/systemd/system/serial-getty@.service.d/autologin.conf <<'EOF'
+          [Service]
+          ExecStart=
+          ExecStart=-/sbin/agetty --autologin root --noclear 115200,57600,38400,9600 - $TERM
+          EOF
+          HOOK
+          chmod 755 "$H/initqueue/settled/99-ventoy-settled.sh" "$H/pre-pivot/90-serial-getty.sh"
+          find rd -type d -exec chmod 755 {} +
+
+          # only our own paths go into the archive (not usr/, usr/bin/ ... which the stock initrd owns)
+          (cd rd && { find var usr/lib/vtoy; ls -d usr/bin/vtoy*; } | LC_ALL=C sort |
+                    cpio -o -H newc -R 0:0 --quiet) > vtoyrd.img
+          cpio -itv < vtoyrd.img
+          echo "::endgroup::"
+
+          echo "::group::Patch ESP"
+          dd if="$IMG" of=esp.bin bs=4M iflag=skip_bytes,count_bytes \
+             skip=$(( ESP_S * 512 )) count=$(( ESP_N * 512 )) status=none
+          mcopy -n -i esp.bin ::/EFI/UBUNTU/GRUB.CFG grub.cfg
+          python3 - grub.cfg <<'PY'
+          import os, sys
+          p = sys.argv[1]
+          cfg = open(p, newline='').read()
+          if 'vtoyrd.img' in cfg:
+              sys.exit('::error::grub.cfg already patched')
+          old_root = "    set root='hd0,gpt4'\n"
+          # under Ventoy the emulated disk is not necessarily hd0: take the disk from $prefix
+          new_root = old_root + ("    if regexp --set=1:vtdisk '^\\(([^,]+),' \"$prefix\"; "
+                                 "then set root=\"${vtdisk},gpt4\"; fi\n")
+          old_rd = 'initrd  /boot/initrd.img\n'
+          new_rd = 'initrd  /boot/initrd.img ${prefix}/vtoyrd.img\n'
+          old_con = ' ro console=tty1 console=ttyS0 quiet'
+          if cfg.count(old_root) != 2 or cfg.count(old_rd) != 2 or cfg.count(old_con) != 1:
+              sys.exit('::error::unexpected grub.cfg layout')
+          cfg = cfg.replace(old_root, new_root).replace(old_rd, new_rd)
+          # first entry: serial console at 115200 (no baud = 9600), screen last so /dev/console,
+          # systemd status and the emergency shell stay on the monitor
+          cfg = cfg.replace(old_con, f" ro {os.environ['KERNEL_CONSOLE']} quiet")
+          open(p, 'w', newline='').write(cfg)
+          PY
+          grep -nE 'vtdisk|vtoyrd|console=' grub.cfg
+          mcopy -o -i esp.bin grub.cfg ::/EFI/UBUNTU/GRUB.CFG
+          mcopy -i esp.bin vtoyrd.img ::/EFI/UBUNTU/VTOYRD.IMG
+          mdir -i esp.bin ::/EFI/UBUNTU
+          [ "$(stat -c %s esp.bin)" -eq $(( ESP_N * 512 )) ]
+
+          mv "$IMG" "$OUT"
+          dd if=esp.bin of="$OUT" bs=4M oflag=seek_bytes seek=$(( ESP_S * 512 )) conv=notrunc status=none
+          rm -rf esp.bin grub.cfg rd
+          echo "::endgroup::"
+          ls -l "$OUT"
+
+      - name: Enable KVM
+        if: env.SMOKE_TEST == 'true'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm || echo "::warning::no /dev/kvm, QEMU falls back to TCG (slow)"
+
+      - name: Smoke Test in QEMU
+        # Boots through the image's own GRUB (QEMU cannot emulate Ventoy), so this checks the patched
+        # grub.cfg + vtoyrd.img + serial autologin; Ventoy's disk mapping still needs real hardware.
+        if: env.SMOKE_TEST == 'true'
+        run: |
+          python3 - "work/fwts-live-$TAG.img.vtoy" smoke-logs <<'PY'
+          import os, re, shutil, socket, subprocess, sys, tempfile, time
+
+          image, log_dir = sys.argv[1], sys.argv[2]
+          ANSI = re.compile(rb'\x1b(\[[0-9;?!=]*[A-Za-z]|\][^\x1b\x07]*(\x1b\\|\x07)|P[^\x1b]*\x1b\\|[78])')
+          PROMPT = b'root@ubuntu:~# '
+          clean = lambda b: ANSI.sub(b'', b).decode('utf-8', 'replace')
+
+          def free_port():
+              with socket.socket() as s:
+                  s.bind(('127.0.0.1', 0))
+                  return s.getsockname()[1]
+
+          class Serial:
+              def __init__(self, port):
+                  for _ in range(100):
+                      try:
+                          self.s = socket.create_connection(('127.0.0.1', port)); break
+                      except OSError:
+                          time.sleep(0.2)
+                  else:
+                      raise RuntimeError(f'cannot connect to QEMU serial on port {port}')
+                  self.s.settimeout(0.2); self.buf = b''
+              def pump(self):
+                  try:
+                      self.buf += self.s.recv(65536)
+                  except socket.timeout:
+                      pass
+              def run(self, cmd, timeout=30):
+                  mark = f'__END{time.monotonic_ns()}__'; start = len(self.buf)
+                  self.s.sendall(f'{cmd}; echo {mark}\n'.encode())
+                  t = time.time()
+                  while time.time() - t < timeout:
+                      self.pump(); out = clean(self.buf[start:])
+                      if out.count(mark) >= 2:     # echoed command line + output
+                          return out.split(mark, 1)[1].rsplit(mark, 1)[0].strip()
+                  raise RuntimeError(f'timeout running {cmd!r}')
+
+          kvm = os.access('/dev/kvm', os.R_OK | os.W_OK)
+          timeout = 180 if kvm else 1200
+          print(f'accel: {"kvm" if kvm else "tcg"}, boot timeout {timeout}s', flush=True)
+          tmp = tempfile.mkdtemp()
+          shutil.copyfile('/usr/share/OVMF/OVMF_VARS_4M.fd', f'{tmp}/vars.fd')
+          ports = [free_port() for _ in range(2)]      # ttyS0, ttyS1; ttyS2 has no UART behind it
+          cmd = ['qemu-system-x86_64', '-m', '4096', '-smp', '2', '-machine', 'q35',
+                 '-accel', 'kvm' if kvm else 'tcg', '-cpu', 'host' if kvm else 'max',
+                 '-drive', 'if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd',
+                 '-drive', f'if=pflash,format=raw,file={tmp}/vars.fd',
+                 '-drive', f'file={os.path.abspath(image)},format=raw,if=virtio,snapshot=on',
+                 '-display', 'none', '-monitor', 'none']
+          for i, p in enumerate(ports):
+              cmd += ['-chardev', f'socket,id=s{i},host=127.0.0.1,port={p},server=on,wait=off',
+                      '-serial', f'chardev:s{i}']
+          qemu = subprocess.Popen(cmd)
+          ser, failures = [], []
+          try:
+              ser = [Serial(p) for p in ports]
+              t = time.time()
+              while time.time() - t < timeout:
+                  if qemu.poll() is not None:
+                      raise RuntimeError(f'QEMU exited with {qemu.returncode}')
+                  for s in ser:
+                      s.pump()
+                  if all(PROMPT in s.buf for s in ser):
+                      break
+              else:
+                  raise RuntimeError(f'no root autologin prompt on ttyS0 and ttyS1 within {timeout}s')
+              print(f'booted to root autologin on ttyS0 and ttyS1 in {int(time.time() - t)}s', flush=True)
+
+              def check(name, ok, detail=''):
+                  print(f'[{"PASS" if ok else "FAIL"}] {name}' + (f': {detail}' if detail else ''))
+                  if not ok:
+                      failures.append(name)
+              s0, s1 = ser
+              check('ttyS0 shell is root', s0.run('id -u') == '0')
+              check('ttyS1 shell is root', s1.run('id -u') == '0')
+              tty = s1.run('tty')
+              check('ttyS1 shell is on /dev/ttyS1', tty == '/dev/ttyS1', tty)
+              cmdline = s1.run('cat /proc/cmdline')
+              check('kernel console= arguments', os.environ['KERNEL_CONSOLE'] in cmdline, cmdline)
+              states = s1.run('systemctl is-active serial-getty@ttyS0 serial-getty@ttyS1 serial-getty@ttyS2').split()
+              check('getty on ttyS0/ttyS1 only', states == ['active', 'active', 'inactive'], ' '.join(states))
+              files = s1.run('ls /run/udev/rules.d/90-serial-getty.rules '
+                             '/run/systemd/system/serial-getty@.service.d/autologin.conf')
+              check('pre-pivot hook wrote /run files', 'No such file' not in files, files.replace('\n', ' '))
+              root = s1.run('findmnt -no SOURCE,FSTYPE /')
+              check('root fs is the writable partition', root.startswith('/dev/') and 'ext4' in root, root)
+              s1.s.sendall(b'systemctl poweroff\n')     # the shell dies with it: no output to wait for
+          except RuntimeError as e:
+              failures.append(str(e)); print(f'::error::{e}')
+          finally:
+              os.makedirs(log_dir, exist_ok=True)
+              for i, s in enumerate(ser):
+                  with open(f'{log_dir}/ttyS{i}.log', 'w') as f:
+                      f.write(clean(s.buf))
+              try:
+                  qemu.wait(30)
+              except subprocess.TimeoutExpired:
+                  qemu.kill()
+              shutil.rmtree(tmp, ignore_errors=True)
+          if failures:
+              sys.exit(f'smoke test failed: {"; ".join(failures)}')
+          print('smoke test passed')
+          PY
+
+      - name: Upload Smoke Test Logs
+        if: always() && env.SMOKE_TEST == 'true'
+        uses: actions/upload-artifact@v5
+        with:
+          name: smoke-logs-${{ matrix.tag }}
+          path: smoke-logs/
+          if-no-files-found: ignore
+
+      - name: Compress and Checksum
+        # GitHub release assets are limited to 2 GiB; the image is 2.5 GB, xz brings it to ~400 MB
+        run: |
+          mkdir -p staging
+          IMG="fwts-live-$TAG.img.vtoy"
+          cd work
+          sha256sum "$IMG" > ../staging/SHA256SUMS.txt
+          time xz -T0 -6 -c "$IMG" > "../staging/$IMG.xz"
+          cd ../staging
+          sha256sum "$IMG.xz" >> SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -l
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v5
+        with:
+          name: artifacts-${{ matrix.tag }}
+          path: staging/
+          compression-level: 0
+
+  # Job 3: Create a GitHub Release for each tag.
+  release:
+    name: 3. Create Release (${{ matrix.tag }})
+    needs: [setup-tags, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: true
+      max-parallel: 1
+      matrix:
+        tag: ${{ fromJson(needs.setup-tags.outputs.tags) }}
+
+    steps:
+      - name: Download Artifacts
+        uses: actions/download-artifact@v5
+        with:
+          name: artifacts-${{ matrix.tag }}
+          path: artifacts/
+
+      - name: List Downloaded Files
+        run: ls -lR artifacts/
+
+      - name: Delete Existing Release and Tag (if any)
+        run: |
+          TAG="${{ matrix.tag }}"
+          echo "Checking for existing release and tag: $TAG"
+          gh release delete "$TAG" --yes --repo "$GITHUB_REPOSITORY" || echo "No existing release found or an error occurred."
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" || echo -e "\nNo existing tag found or an error occurred."
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ matrix.tag }}
+          name: fwts-live ${{ matrix.tag }} for Ventoy
+          body: |
+            ### fwts-live `${{ matrix.tag }}` (Ventoy vtoyboot image)
+
+            Built from [fwts/fwts-live ${{ matrix.tag }}](https://github.com/fwts/fwts-live/releases/tag/${{ matrix.tag }}) with [vtoyboot 1.0.36](https://github.com/ventoy/vtoyboot/releases/tag/v1.0.36).
+            Only the EFI System Partition is changed; the rest of the image is the official release.
+
+            **Usage**
+            1. Decompress: `xz -d fwts-live-${{ matrix.tag }}.img.vtoy.xz` (or 7-Zip on Windows).
+            2. Copy `fwts-live-${{ matrix.tag }}.img.vtoy` to the Ventoy USB. The extension must stay `.vtoy`.
+            3. UEFI boot with Secure Boot off, pick the file in Ventoy, then **Firmware Test Suite**.
+
+            **Added by this build**
+            - Kernel console `console=ttyS0,115200n8 console=tty0`.
+            - Root autologin shell (115200 8N1) on every serial port with a real UART (ttyS0, ttyS4, ...).
+
+            **Assets**
+            - `fwts-live-${{ matrix.tag }}.img.vtoy.xz`: the image, xz-compressed (GitHub assets are limited to 2 GiB).
+            - `SHA256SUMS.txt`: SHA256 of the decompressed `.img.vtoy` and of the `.xz`.
+          files: |
+            artifacts/fwts-live-${{ matrix.tag }}.img.vtoy.xz
+            artifacts/SHA256SUMS.txt
