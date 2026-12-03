@@ -1,2 +1,88 @@
 # fwts-live-vtoy-builder
-Build Ventoy-bootable fwts-live (Firmware Test Suite) images (.img.vtoy) with serial console autologin, auto-released weekly via GitHub Actions
+
+GitHub Actions that turn the official [fwts-live](https://github.com/fwts/fwts-live) (Firmware Test Suite live image) releases into **Ventoy-bootable `.img.vtoy` images**, smoke-test them in QEMU, and publish them as GitHub Releases.
+
+## Why
+
+Since 26.07.00, fwts-live uses dracut + systemd in its initrd, so Ventoy's built-in fwts-live support no longer finds the root filesystem. These images boot through Ventoy's **vtoyboot** (Linux vDisk) path instead:
+
+- Ventoy only maps the `.vtoy` file as a disk; the image's own GRUB and kernel do the rest.
+- The vtoyboot disk-mapping hook is added as an extra initrd on the EFI System Partition. GRUB loads it right after the stock initrd.
+- **Only the EFI System Partition is changed.** The rest of the image is byte-identical to the official release.
+
+Each image also gets:
+
+- Kernel console `console=ttyS0,115200n8 console=tty0` on the first boot entry.
+- A **root autologin shell (115200 8N1) on every serial port with a real UART**: ttyS0, ttyS4, or whatever number the BIOS UART mode assigns. All fwts-live accounts are locked, so a plain login prompt would be unusable.
+
+## Download and use
+
+1. Get `fwts-live-<version>.img.vtoy.xz` and `SHA256SUMS.txt` from [Releases](../../releases/latest).
+2. Decompress it (7-Zip on Windows) and verify:
+   ```bash
+   xz -d fwts-live-26.11.00-x86_64.img.vtoy.xz
+   ```
+   ```bash
+   sha256sum -c --ignore-missing SHA256SUMS.txt
+   ```
+3. Copy `fwts-live-<version>.img.vtoy` to the Ventoy USB. **Keep the `.vtoy` extension**: it is what selects Ventoy's vtoyboot path.
+4. On the machine under test: UEFI boot, **Secure Boot off**. Pick the file in Ventoy, then **Firmware Test Suite**.
+5. The fwts menu runs on the screen (tty1). Each serial port gives a root shell.
+6. Results are written back into the image's `fwts-result` partition. Shut down normally, then open the `.img.vtoy` with 7-Zip to get the logs.
+
+Images are xz-compressed because GitHub release assets are limited to 2 GiB and the image is 2.5 GB.
+
+## Workflows
+
+| Workflow | Trigger | What it does |
+|---|---|---|
+| [`monitor-fwts-live-tags.yml`](.github/workflows/monitor-fwts-live-tags.yml) | Weekly (Fri 18:00 UTC), or manually | Finds the newest `NN.NN.NN-x86_64` tag of fwts/fwts-live. Once its `.img.xz` and `SHA256SUM.txt` entry are published and the tag differs from [`last_processed_fwts_live_tag.txt`](last_processed_fwts_live_tag.txt), it calls the build workflow, then commits the new tag to that file. |
+| [`build-and-release.yml`](.github/workflows/build-and-release.yml) | Manually (comma-separated tags), or from the monitor | One job per tag: build, QEMU smoke test, xz, GitHub Release. An existing release with the same tag is replaced. |
+
+### Build steps
+
+1. Reject tags older than 26.07.00. Those images use initramfs-tools and boot as plain `.img` with Ventoy.
+2. Download `fwts-live-<tag>.img.xz` and check it against fwts-live's `SHA256SUM.txt`.
+3. Download `vtoyboot-1.0.36.iso` from [ventoy/vtoyboot](https://github.com/ventoy/vtoyboot/releases/tag/v1.0.36) and check its pinned SHA256.
+4. Build the extra initrd (`vtoyrd.img`, a newc cpio):
+   - The vtoyboot dracut `initqueue/settled` hook and its tools (`vtoydump`, `vtoypartx`, `vtoytool`).
+   - Fallback `awk` (mawk from the image's rootfs) and `head` for the 26.07–26.09 initrds, which have neither. They are only used when the initrd lacks its own.
+   - A dracut `pre-pivot` hook that writes a udev rule and a `serial-getty@` drop-in into `/run` (kept across switch-root), so the rootfs stays untouched.
+5. Patch the ESP with mtools:
+   - Add `EFI/UBUNTU/VTOYRD.IMG`.
+   - In `grub.cfg`, load it after the stock initrd, take the disk from `$prefix` instead of a hard-coded `hd0`, and set the console arguments.
+
+### Smoke test
+
+The image is booted in QEMU (UEFI/OVMF, KVM when available, disk opened with `snapshot=on`) with two serial ports. The test checks:
+
+- root autologin on ttyS0 and ttyS1
+- the kernel `console=` arguments
+- no getty on ttyS2, which has no UART behind it
+- the `/run` files written by the pre-pivot hook
+- the root filesystem is the image's `writable` partition
+
+The serial logs are uploaded as a workflow artifact. QEMU cannot emulate Ventoy itself, so the Ventoy disk mapping still needs a test on real hardware.
+
+### Run a build manually
+
+**Actions** → **Build and Release fwts-live Ventoy images** → **Run workflow**. Enter one or more tags, e.g. `26.11.00-x86_64` or `26.09.00-x86_64,26.11.00-x86_64`.
+
+### Repository setup
+
+- **Settings → Actions → General → Workflow permissions**: set to **Read and write**, so the workflows can create releases and commit `last_processed_fwts_live_tag.txt`.
+- `last_processed_fwts_live_tag.txt` starts empty, so the first monitor run builds the latest fwts-live release.
+
+## Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| Stuck at `A start job is running for /dev/disk/by-label/writable` | The Ventoy hook did not map the disk. In the emergency shell, run `dmsetup ls`, `ls /dev/mapper`, `vtoydump; echo $?` and `cat /tmp/vtoy.log`. Make sure the file name ends in `.vtoy`. |
+| GRUB says `file not found` | Press `c`, then run `echo $prefix` and `ls` to see the disk name and where `vtoyrd.img` is. |
+| No output on a serial port | Use 115200 8N1. Check that the port shows up as a `ttyS*` device with real hardware: `cat /sys/class/tty/ttyS4/type` should not be `0`. |
+| Need verbose boot output | In the GRUB menu, press `e`, remove `quiet`, and add `systemd.show_status=1 rd.shell systemd.setenv=SYSTEMD_SULOGIN_FORCE=1`. |
+
+## Credits and licenses
+
+- [fwts-live](https://github.com/fwts/fwts-live) / [fwts](https://github.com/fwts/fwts) by Canonical: the images are their releases with a modified ESP.
+- [Ventoy](https://github.com/ventoy/Ventoy) and [vtoyboot](https://github.com/ventoy/vtoyboot) by longpanda (GPLv3): the vtoyboot hook and tools are taken unmodified from the vtoyboot 1.0.36 release ISO, apart from two shell compatibility fixes in the hook.
