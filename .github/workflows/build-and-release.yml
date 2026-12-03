@@ -45,13 +45,16 @@ jobs:
           echo "Versions: ${tags_json}"
           echo "tags=${tags_json}" >> "$GITHUB_OUTPUT"
 
-  # Job 2: Build, smoke-test and compress the .img.vtoy for each tag.
+  # Job 2: Build, smoke-test, compress and release the .img.vtoy for each version (in parallel).
+  # A version that fails is not released; the others still are.
   build:
-    name: 2. Build & Test (${{ matrix.tag }})
+    name: 2. Build & Release (${{ matrix.tag }})
     needs: setup-tags
     if: needs.setup-tags.outputs.tags != '[]'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60                         # normal run ~4 min; TCG smoke-test fallback ~25 min
+    timeout-minutes: 60                         # normal run ~3 min; TCG smoke-test fallback ~25 min
+    permissions:
+      contents: write                           # create releases and tags
     strategy:
       fail-fast: false
       matrix:
@@ -78,7 +81,7 @@ jobs:
           fi
           # no man page indexing (slow dpkg trigger); no Recommends (qemu would pull GTK/SDL/SPICE)
           sudo rm -f /var/lib/man-db/auto-update
-          APT="sudo timeout 240 apt-get -q -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o DPkg::Lock::Timeout=60"
+          APT="sudo timeout 120 apt-get -q -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o DPkg::Lock::Timeout=60"
           for i in 1 2 3; do
             if $APT update && $APT install -y --no-install-recommends $PKGS; then
               exit 0
@@ -382,74 +385,46 @@ jobs:
           if-no-files-found: ignore
 
       - name: Compress and Checksum
-        # GitHub release assets are limited to 2 GiB; the image is 2.5 GB, xz brings it to ~400 MB
+        # GitHub release assets are limited to 2 GiB and the image is 2.5 GB. xz -1 is ~4x faster
+        # than -6 on the 4-core runner for ~9% more size (about 438 vs 403 MB).
         run: |
           mkdir -p staging
           IMG="fwts-live-$TAG.img.vtoy"
           cd work
           sha256sum "$IMG" > ../staging/SHA256SUMS.txt
-          time xz -T0 -6 -c "$IMG" > "../staging/$IMG.xz"
+          time xz -T0 -1 -c "$IMG" > "../staging/$IMG.xz"
           cd ../staging
           sha256sum "$IMG.xz" >> SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -l
 
-      - name: Upload Artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: artifacts-${{ matrix.tag }}
-          path: staging/
-          compression-level: 0
-
-  # Job 3: Create a GitHub Release for each tag.
-  release:
-    name: 3. Create Release (${{ matrix.tag }})
-    needs: [setup-tags, build]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: true
-      max-parallel: 1
-      matrix:
-        tag: ${{ fromJson(needs.setup-tags.outputs.tags) }}
-    env:
-      UPSTREAM_TAG: ${{ matrix.tag }}-x86_64
-
-    steps:
-      - name: Download Artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: artifacts-${{ matrix.tag }}
-          path: artifacts/
-
-      - name: List Downloaded Files
-        run: ls -lR artifacts/
-
+      # The release is created right here, from the runner's disk: no 430 MB artifact upload +
+      # download round trip through a separate job.
       - name: Delete Existing Release and Tag (if any)
-        run: |
-          TAG="${{ matrix.tag }}"
-          echo "Checking for existing release and tag: $TAG"
-          gh release delete "$TAG" --yes --repo "$GITHUB_REPOSITORY" || echo "No existing release found or an error occurred."
-          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" || echo -e "\nNo existing tag found or an error occurred."
         env:
           GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
+          VER: ${{ matrix.tag }}
+        run: |
+          echo "Checking for existing release and tag: $VER"
+          gh release delete "$VER" --yes --repo "$GITHUB_REPOSITORY" || echo "No existing release found or an error occurred."
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$VER" || echo -e "\nNo existing tag found or an error occurred."
 
       - name: Decide Whether This Is the Latest Release
-        # Only the highest version is marked "Latest" (the README links to releases/latest),
-        # so rebuilding an older tag later does not take that mark away from the newest one.
+        # Only the highest version is marked "Latest" (the README links to releases/latest). The
+        # versions of this whole run are included, so parallel jobs agree on which one it is, and
+        # rebuilding an older version later does not take the mark away from the newest one.
         id: latest
-        run: |
-          TAG="${{ matrix.tag }}"
-          NEWEST=$( { gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName'; echo "$TAG"; } |
-                    grep -E '^[0-9]{2}\.[0-9]{2}\.[0-9]{2}$' | sort -V | tail -n 1)
-          echo "Newest release: $NEWEST"
-          if [ "$NEWEST" = "$TAG" ]; then echo "make_latest=true" >> "$GITHUB_OUTPUT"
-          else echo "make_latest=false" >> "$GITHUB_OUTPUT"; fi
         env:
           GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
+          VER: ${{ matrix.tag }}
+          RUN_VERSIONS: ${{ needs.setup-tags.outputs.tags }}
+        run: |
+          NEWEST=$( { gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName'
+                      echo "$RUN_VERSIONS" | jq -r '.[]'; } |
+                    grep -E '^[0-9]{2}\.[0-9]{2}\.[0-9]{2}$' | sort -V | tail -n 1)
+          echo "Newest version: $NEWEST"
+          if [ "$NEWEST" = "$VER" ]; then echo "make_latest=true" >> "$GITHUB_OUTPUT"
+          else echo "make_latest=false" >> "$GITHUB_OUTPUT"; fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
@@ -460,12 +435,12 @@ jobs:
           body: |
             ### fwts-live `${{ matrix.tag }}` (Ventoy vtoyboot image, x86_64)
 
-            Built from [fwts/fwts-live ${{ env.UPSTREAM_TAG }}](https://github.com/fwts/fwts-live/releases/tag/${{ env.UPSTREAM_TAG }}) with [vtoyboot 1.0.36](https://github.com/ventoy/vtoyboot/releases/tag/v1.0.36).
+            Built from [fwts/fwts-live ${{ env.TAG }}](https://github.com/fwts/fwts-live/releases/tag/${{ env.TAG }}) with [vtoyboot 1.0.36](https://github.com/ventoy/vtoyboot/releases/tag/v1.0.36).
             Only the EFI System Partition is changed; the rest of the image is the official release.
 
             **Usage**
-            1. Decompress: `xz -d fwts-live-${{ env.UPSTREAM_TAG }}.img.vtoy.xz` (or 7-Zip on Windows).
-            2. Copy `fwts-live-${{ env.UPSTREAM_TAG }}.img.vtoy` to the Ventoy USB. The extension must stay `.vtoy`.
+            1. Decompress: `xz -d fwts-live-${{ env.TAG }}.img.vtoy.xz` (or 7-Zip on Windows).
+            2. Copy `fwts-live-${{ env.TAG }}.img.vtoy` to the Ventoy USB. The extension must stay `.vtoy`.
             3. UEFI boot with Secure Boot off, pick the file in Ventoy, then **Firmware Test Suite**.
 
             **Added by this build**
@@ -473,8 +448,8 @@ jobs:
             - Root autologin shell (115200 8N1) on every serial port with a real UART (ttyS0, ttyS4, ...).
 
             **Assets**
-            - `fwts-live-${{ env.UPSTREAM_TAG }}.img.vtoy.xz`: the image, xz-compressed (GitHub assets are limited to 2 GiB).
+            - `fwts-live-${{ env.TAG }}.img.vtoy.xz`: the image, xz-compressed (GitHub assets are limited to 2 GiB).
             - `SHA256SUMS.txt`: SHA256 of the decompressed `.img.vtoy` and of the `.xz`.
           files: |
-            artifacts/fwts-live-${{ env.UPSTREAM_TAG }}.img.vtoy.xz
-            artifacts/SHA256SUMS.txt
+            staging/fwts-live-${{ env.TAG }}.img.vtoy.xz
+            staging/SHA256SUMS.txt
