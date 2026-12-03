@@ -39,7 +39,7 @@ Images are xz-compressed (about 440 MB) because GitHub release assets are limite
 | Workflow | Trigger | What it does |
 |---|---|---|
 | [`monitor-fwts-live-tags.yml`](.github/workflows/monitor-fwts-live-tags.yml) | Weekly (Fri 18:00 UTC), or manually | Finds the newest `NN.NN.NN-x86_64` tag of fwts/fwts-live. Once its `.img.xz` and `SHA256SUM.txt` entry are published and the tag differs from [`last_processed_fwts_live_tag.txt`](last_processed_fwts_live_tag.txt), it calls the build workflow, then commits the new tag to that file. |
-| [`build-and-release.yml`](.github/workflows/build-and-release.yml) | Manually (comma-separated versions), or from the monitor | One parallel job per version: build, QEMU smoke test, xz, then the GitHub Release straight from that job (about 3 minutes). An existing release with the same tag is replaced. A version that fails is not released; the others still are. Only the highest version is marked **Latest**. |
+| [`build-and-release.yml`](.github/workflows/build-and-release.yml) | Manually (comma-separated versions), or from the monitor | A draft release per version, then one parallel job per version: build, QEMU smoke test, xz, and upload straight into its draft (about 3 minutes). A last job publishes the drafts one by one, lowest version first, so the releases stay in version order. An existing release with the same tag is replaced; a version that fails is not released and its old release is kept, while the others still are. Only the highest version is marked **Latest**. |
 
 ### Build steps
 
@@ -88,3 +88,4 @@ The serial logs are uploaded as a workflow artifact. QEMU cannot emulate Ventoy 
 
 - [fwts-live](https://github.com/fwts/fwts-live) / [fwts](https://github.com/fwts/fwts) by Canonical: the images are their releases with a modified ESP.
 - [Ventoy](https://github.com/ventoy/Ventoy) and [vtoyboot](https://github.com/ventoy/vtoyboot) by longpanda (GPLv3): the vtoyboot hook and tools are taken unmodified from the vtoyboot 1.0.36 release ISO, apart from two shell compatibility fixes in the hook.
+
