@@ -32,14 +32,14 @@ Each image also gets:
 
 Releases are tagged with the fwts-live version (`26.11.00`). The upstream tag is `26.11.00-x86_64`; fwts-live has only published x86_64 since 23.03. File names keep the upstream form, so each image name matches the official `.img` it was built from.
 
-Images are xz-compressed because GitHub release assets are limited to 2 GiB and the image is 2.5 GB.
+Images are xz-compressed (about 440 MB) because GitHub release assets are limited to 2 GiB and the image is 2.5 GB.
 
 ## Workflows
 
 | Workflow | Trigger | What it does |
 |---|---|---|
 | [`monitor-fwts-live-tags.yml`](.github/workflows/monitor-fwts-live-tags.yml) | Weekly (Fri 18:00 UTC), or manually | Finds the newest `NN.NN.NN-x86_64` tag of fwts/fwts-live. Once its `.img.xz` and `SHA256SUM.txt` entry are published and the tag differs from [`last_processed_fwts_live_tag.txt`](last_processed_fwts_live_tag.txt), it calls the build workflow, then commits the new tag to that file. |
-| [`build-and-release.yml`](.github/workflows/build-and-release.yml) | Manually (comma-separated versions), or from the monitor | One job per version: build, QEMU smoke test, xz, GitHub Release. An existing release with the same tag is replaced. Only the highest version is marked **Latest**. |
+| [`build-and-release.yml`](.github/workflows/build-and-release.yml) | Manually (comma-separated versions), or from the monitor | One parallel job per version: build, QEMU smoke test, xz, then the GitHub Release straight from that job (about 3 minutes). An existing release with the same tag is replaced. A version that fails is not released; the others still are. Only the highest version is marked **Latest**. |
 
 ### Build steps
 
