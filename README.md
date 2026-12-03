@@ -17,7 +17,7 @@ Each image also gets:
 
 ## Download and use
 
-1. Get `fwts-live-<version>.img.vtoy.xz` and `SHA256SUMS.txt` from [Releases](../../releases/latest).
+1. Get `fwts-live-<version>-x86_64.img.vtoy.xz` and `SHA256SUMS.txt` from [Releases](../../releases/latest).
 2. Decompress it (7-Zip on Windows) and verify:
    ```bash
    xz -d fwts-live-26.11.00-x86_64.img.vtoy.xz
@@ -25,10 +25,12 @@ Each image also gets:
    ```bash
    sha256sum -c --ignore-missing SHA256SUMS.txt
    ```
-3. Copy `fwts-live-<version>.img.vtoy` to the Ventoy USB. **Keep the `.vtoy` extension**: it is what selects Ventoy's vtoyboot path.
+3. Copy `fwts-live-<version>-x86_64.img.vtoy` to the Ventoy USB. **Keep the `.vtoy` extension**: it is what selects Ventoy's vtoyboot path.
 4. On the machine under test: UEFI boot, **Secure Boot off**. Pick the file in Ventoy, then **Firmware Test Suite**.
 5. The fwts menu runs on the screen (tty1). Each serial port gives a root shell.
 6. Results are written back into the image's `fwts-result` partition. Shut down normally, then open the `.img.vtoy` with 7-Zip to get the logs.
+
+Releases are tagged with the fwts-live version (`26.11.00`). The upstream tag is `26.11.00-x86_64`; fwts-live has only published x86_64 since 23.03. File names keep the upstream form, so each image name matches the official `.img` it was built from.
 
 Images are xz-compressed because GitHub release assets are limited to 2 GiB and the image is 2.5 GB.
 
@@ -37,12 +39,12 @@ Images are xz-compressed because GitHub release assets are limited to 2 GiB and 
 | Workflow | Trigger | What it does |
 |---|---|---|
 | [`monitor-fwts-live-tags.yml`](.github/workflows/monitor-fwts-live-tags.yml) | Weekly (Fri 18:00 UTC), or manually | Finds the newest `NN.NN.NN-x86_64` tag of fwts/fwts-live. Once its `.img.xz` and `SHA256SUM.txt` entry are published and the tag differs from [`last_processed_fwts_live_tag.txt`](last_processed_fwts_live_tag.txt), it calls the build workflow, then commits the new tag to that file. |
-| [`build-and-release.yml`](.github/workflows/build-and-release.yml) | Manually (comma-separated tags), or from the monitor | One job per tag: build, QEMU smoke test, xz, GitHub Release. An existing release with the same tag is replaced. |
+| [`build-and-release.yml`](.github/workflows/build-and-release.yml) | Manually (comma-separated versions), or from the monitor | One job per version: build, QEMU smoke test, xz, GitHub Release. An existing release with the same tag is replaced. Only the highest version is marked **Latest**. |
 
 ### Build steps
 
-1. Reject tags older than 26.07.00. Those images use initramfs-tools and boot as plain `.img` with Ventoy.
-2. Download `fwts-live-<tag>.img.xz` and check it against fwts-live's `SHA256SUM.txt`.
+1. Reject versions older than 26.07.00. Those images use initramfs-tools and boot as plain `.img` with Ventoy.
+2. Download `fwts-live-<version>-x86_64.img.xz` and check it against fwts-live's `SHA256SUM.txt`.
 3. Download `vtoyboot-1.0.36.iso` from [ventoy/vtoyboot](https://github.com/ventoy/vtoyboot/releases/tag/v1.0.36) and check its pinned SHA256.
 4. Build the extra initrd (`vtoyrd.img`, a newc cpio):
    - The vtoyboot dracut `initqueue/settled` hook and its tools (`vtoydump`, `vtoypartx`, `vtoytool`).
@@ -66,7 +68,7 @@ The serial logs are uploaded as a workflow artifact. QEMU cannot emulate Ventoy 
 
 ### Run a build manually
 
-**Actions** → **Build and Release fwts-live Ventoy images** → **Run workflow**. Enter one or more tags, e.g. `26.11.00-x86_64` or `26.09.00-x86_64,26.11.00-x86_64`.
+**Actions** → **Build and Release fwts-live Ventoy images** → **Run workflow**. Enter one or more versions, e.g. `26.11.00` or `26.07.00,26.09.00,26.11.00`. The upstream form `26.11.00-x86_64` works too.
 
 ### Repository setup
 
