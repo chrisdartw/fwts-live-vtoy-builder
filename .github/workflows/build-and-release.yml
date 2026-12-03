@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tags:
-        description: 'Comma-separated fwts-live tags, 26.07.00 or later (e.g., 26.09.00-x86_64,26.11.00-x86_64)'
+        description: 'Comma-separated fwts-live versions, 26.07.00 or later (e.g., 26.09.00,26.11.00; the upstream -x86_64 suffix is optional)'
         required: true
-        default: '26.11.00-x86_64'
+        default: '26.11.00'
       smoke_test:
         description: 'Boot each image in QEMU and check serial autologin before releasing'
         type: boolean
@@ -18,7 +18,7 @@ on:
   workflow_call:
     inputs:
       tags:
-        description: 'A single fwts-live tag to process'
+        description: 'A single fwts-live version or upstream tag (26.11.00 or 26.11.00-x86_64)'
         required: true
         type: string
       smoke_test:
@@ -26,7 +26,9 @@ on:
         default: true
 
 jobs:
-  # Job 1: Prepare the list of tags to process.
+  # Job 1: Prepare the list of versions to process.
+  # Releases here are tagged with the short version (26.11.00); the upstream fwts-live tag is
+  # <version>-x86_64 (fwts-live has only published x86_64 since 23.03). Both forms are accepted.
   setup-tags:
     name: 1. Prepare Tags
     runs-on: ubuntu-24.04
@@ -39,7 +41,8 @@ jobs:
           TAGS_INPUT: ${{ inputs.tags }}
         run: |
           echo "Processing tags: ${TAGS_INPUT}"
-          tags_json=$(echo "${TAGS_INPUT}" | jq -R -c 'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
+          tags_json=$(echo "${TAGS_INPUT}" | jq -R -c 'split(",") | map(gsub("^\\s+|\\s+$"; "") | sub("-x86_64$"; "")) | map(select(length > 0)) | unique')
+          echo "Versions: ${tags_json}"
           echo "tags=${tags_json}" >> "$GITHUB_OUTPUT"
 
   # Job 2: Build, smoke-test and compress the .img.vtoy for each tag.
@@ -53,7 +56,7 @@ jobs:
       matrix:
         tag: ${{ fromJson(needs.setup-tags.outputs.tags) }}
     env:
-      TAG: ${{ matrix.tag }}
+      TAG: ${{ matrix.tag }}-x86_64              # upstream fwts-live tag, also used in the file names
       SMOKE_TEST: ${{ inputs.smoke_test }}
       VTOYBOOT_VER: '1.0.36'
       # sha256 of https://github.com/ventoy/vtoyboot/releases/download/v1.0.36/vtoyboot-1.0.36.iso
@@ -75,7 +78,7 @@ jobs:
         run: |
           # 26.07.00+ uses dracut; older images use initramfs-tools and boot from the plain .img with Ventoy
           if ! [[ "$TAG" =~ ^([0-9]{2})\.([0-9]{2})\.([0-9]{2})-x86_64$ ]]; then
-            echo "::error::bad tag '$TAG' (expected e.g. 26.11.00-x86_64)"; exit 1
+            echo "::error::bad version '${{ matrix.tag }}' (expected e.g. 26.11.00)"; exit 1
           fi
           if (( 10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]} < 2607 )); then
             echo "::error::$TAG is older than 26.07.00 (initramfs-tools): boot the plain .img with Ventoy instead"; exit 1
@@ -351,7 +354,7 @@ jobs:
 
       - name: Upload Smoke Test Logs
         if: always() && env.SMOKE_TEST == 'true'
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: smoke-logs-${{ matrix.tag }}
           path: smoke-logs/
@@ -371,7 +374,7 @@ jobs:
           ls -l
 
       - name: Upload Artifacts
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: artifacts-${{ matrix.tag }}
           path: staging/
@@ -389,10 +392,12 @@ jobs:
       max-parallel: 1
       matrix:
         tag: ${{ fromJson(needs.setup-tags.outputs.tags) }}
+    env:
+      UPSTREAM_TAG: ${{ matrix.tag }}-x86_64
 
     steps:
       - name: Download Artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           name: artifacts-${{ matrix.tag }}
           path: artifacts/
@@ -410,20 +415,36 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
 
+      - name: Decide Whether This Is the Latest Release
+        # Only the highest version is marked "Latest" (the README links to releases/latest),
+        # so rebuilding an older tag later does not take that mark away from the newest one.
+        id: latest
+        run: |
+          TAG="${{ matrix.tag }}"
+          NEWEST=$( { gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName'; echo "$TAG"; } |
+                    grep -E '^[0-9]{2}\.[0-9]{2}\.[0-9]{2}$' | sort -V | tail -n 1)
+          echo "Newest release: $NEWEST"
+          if [ "$NEWEST" = "$TAG" ]; then echo "make_latest=true" >> "$GITHUB_OUTPUT"
+          else echo "make_latest=false" >> "$GITHUB_OUTPUT"; fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ matrix.tag }}
-          name: fwts-live ${{ matrix.tag }} for Ventoy
+          name: fwts-live ${{ matrix.tag }}
+          make_latest: ${{ steps.latest.outputs.make_latest }}
           body: |
-            ### fwts-live `${{ matrix.tag }}` (Ventoy vtoyboot image)
+            ### fwts-live `${{ matrix.tag }}` (Ventoy vtoyboot image, x86_64)
 
-            Built from [fwts/fwts-live ${{ matrix.tag }}](https://github.com/fwts/fwts-live/releases/tag/${{ matrix.tag }}) with [vtoyboot 1.0.36](https://github.com/ventoy/vtoyboot/releases/tag/v1.0.36).
+            Built from [fwts/fwts-live ${{ env.UPSTREAM_TAG }}](https://github.com/fwts/fwts-live/releases/tag/${{ env.UPSTREAM_TAG }}) with [vtoyboot 1.0.36](https://github.com/ventoy/vtoyboot/releases/tag/v1.0.36).
             Only the EFI System Partition is changed; the rest of the image is the official release.
 
             **Usage**
-            1. Decompress: `xz -d fwts-live-${{ matrix.tag }}.img.vtoy.xz` (or 7-Zip on Windows).
-            2. Copy `fwts-live-${{ matrix.tag }}.img.vtoy` to the Ventoy USB. The extension must stay `.vtoy`.
+            1. Decompress: `xz -d fwts-live-${{ env.UPSTREAM_TAG }}.img.vtoy.xz` (or 7-Zip on Windows).
+            2. Copy `fwts-live-${{ env.UPSTREAM_TAG }}.img.vtoy` to the Ventoy USB. The extension must stay `.vtoy`.
             3. UEFI boot with Secure Boot off, pick the file in Ventoy, then **Firmware Test Suite**.
 
             **Added by this build**
@@ -431,8 +452,8 @@ jobs:
             - Root autologin shell (115200 8N1) on every serial port with a real UART (ttyS0, ttyS4, ...).
 
             **Assets**
-            - `fwts-live-${{ matrix.tag }}.img.vtoy.xz`: the image, xz-compressed (GitHub assets are limited to 2 GiB).
+            - `fwts-live-${{ env.UPSTREAM_TAG }}.img.vtoy.xz`: the image, xz-compressed (GitHub assets are limited to 2 GiB).
             - `SHA256SUMS.txt`: SHA256 of the decompressed `.img.vtoy` and of the `.xz`.
           files: |
-            artifacts/fwts-live-${{ matrix.tag }}.img.vtoy.xz
+            artifacts/fwts-live-${{ env.UPSTREAM_TAG }}.img.vtoy.xz
             artifacts/SHA256SUMS.txt
