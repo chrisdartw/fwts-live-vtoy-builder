@@ -27,6 +27,9 @@ Each image also gets:
    ```
 3. Copy `fwts-live-<version>-x86_64.img.vtoy` to the Ventoy USB. **Keep the `.vtoy` extension**: it is what selects Ventoy's vtoyboot path.
 4. On the machine under test: UEFI boot, **Secure Boot off**. Pick the file in Ventoy, then **Firmware Test Suite**.
+   - The image itself still boots with Secure Boot on: the signed shim and GRUB are untouched, and Secure Boot does not cover `grub.cfg` or initrds.
+   - But with Secure Boot on, the kernel runs in lockdown mode (`/sys/kernel/security/lockdown` shows `[integrity]`), so root cannot read `/dev/mem` and fwts quietly runs fewer checks, e.g. `Cannot mmap SMBIOS region` in `dmicheck`. They are reported as skipped or simply not run, not as failures.
+   - Ventoy with Secure Boot on also needs its key enrolled in MokManager first.
 5. The fwts menu runs on the screen (tty1). Each serial port gives a root shell.
 6. Results are written back into the image's `fwts-result` partition. Shut down normally, then open the `.img.vtoy` with 7-Zip to get the logs.
 
@@ -52,7 +55,7 @@ Images are xz-compressed (about 440 MB) because GitHub release assets are limite
    - A dracut `pre-pivot` hook that writes a udev rule and a `serial-getty@` drop-in into `/run` (kept across switch-root), so the rootfs stays untouched.
 5. Patch the ESP with mtools:
    - Add `EFI/UBUNTU/VTOYRD.IMG`.
-   - In `grub.cfg`, load it after the stock initrd, take the disk from `$prefix` instead of a hard-coded `hd0`, and set the console arguments.
+   - In `grub.cfg`, load it after the stock initrd, take the disk from `$prefix` instead of a hard-coded `hd0` (for the root and for the splash background and font, which otherwise fail under Ventoy with `disk 'hd0,gpt4' not found`), and set the console arguments.
 
 ### Smoke test
 
