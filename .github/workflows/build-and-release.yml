@@ -32,6 +32,8 @@ jobs:
   setup-tags:
     name: 1. Prepare Tags
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write                           # create the draft releases
     outputs:
       tags: ${{ steps.set-tags.outputs.tags }}
     steps:
@@ -45,16 +47,50 @@ jobs:
           echo "Versions: ${tags_json}"
           echo "tags=${tags_json}" >> "$GITHUB_OUTPUT"
 
-  # Job 2: Build, smoke-test, compress and release the .img.vtoy for each version (in parallel).
-  # A version that fails is not released; the others still are.
+      - name: Create Draft Releases in Version Order
+        # One draft per version, smallest first. Drafts have a temporary tag name (no git tag is
+        # created for a draft), so an existing release of the same version stays until job 3
+        # replaces it, and stays for good if this build fails.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSIONS: ${{ steps.set-tags.outputs.tags }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          for VER in $(echo "$VERSIONS" | jq -r '.[]' | sort -V); do
+            TAG="$VER-x86_64"
+            cat > notes.md <<EOF
+          ### fwts-live \`$VER\` (Ventoy vtoyboot image, x86_64)
+
+          Built from [fwts/fwts-live $TAG](https://github.com/fwts/fwts-live/releases/tag/$TAG) with [vtoyboot 1.0.36](https://github.com/ventoy/vtoyboot/releases/tag/v1.0.36).
+          Only the EFI System Partition is changed; the rest of the image is the official release.
+
+          **Usage**
+          1. Decompress: \`xz -d fwts-live-$TAG.img.vtoy.xz\` (or 7-Zip on Windows).
+          2. Copy \`fwts-live-$TAG.img.vtoy\` to the Ventoy USB. The extension must stay \`.vtoy\`.
+          3. UEFI boot with Secure Boot off, pick the file in Ventoy, then **Firmware Test Suite**.
+
+          **Added by this build**
+          - Kernel console \`console=ttyS0,115200n8 console=tty0\`.
+          - Root autologin shell (115200 8N1) on every serial port with a real UART (ttyS0, ttyS4, ...).
+
+          **Assets**
+          - \`fwts-live-$TAG.img.vtoy.xz\`: the image, xz-compressed (GitHub assets are limited to 2 GiB).
+          - \`SHA256SUMS.txt\`: SHA256 of the decompressed \`.img.vtoy\` and of the \`.xz\`.
+          EOF
+            gh release create "build-$RUN_ID-$VER" --draft --target "$GITHUB_SHA" \
+               --title "fwts-live $VER" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
+          done
+
+  # Job 2: Build, smoke-test and compress the .img.vtoy for each version (in parallel), and upload
+  # it to its draft release. A version that fails is not released; the others still are.
   build:
-    name: 2. Build & Release (${{ matrix.tag }})
+    name: 2. Build (${{ matrix.tag }})
     needs: setup-tags
     if: needs.setup-tags.outputs.tags != '[]'
     runs-on: ubuntu-24.04
     timeout-minutes: 60                         # normal run ~3 min; TCG smoke-test fallback ~25 min
     permissions:
-      contents: write                           # create releases and tags
+      contents: write                           # upload to the draft releases
     strategy:
       fail-fast: false
       matrix:
@@ -398,58 +434,61 @@ jobs:
           cat SHA256SUMS.txt
           ls -l
 
-      # The release is created right here, from the runner's disk: no 430 MB artifact upload +
-      # download round trip through a separate job.
-      - name: Delete Existing Release and Tag (if any)
+      # Upload straight from the runner's disk into this version's draft release (created in job 1),
+      # no 430 MB artifact round trip. SHA256SUMS.txt goes last: job 3 publishes only drafts that have it.
+      - name: Upload to Draft Release
         env:
           GH_TOKEN: ${{ github.token }}
-          VER: ${{ matrix.tag }}
+          DRAFT: build-${{ github.run_id }}-${{ matrix.tag }}
         run: |
-          echo "Checking for existing release and tag: $VER"
-          gh release delete "$VER" --yes --repo "$GITHUB_REPOSITORY" || echo "No existing release found or an error occurred."
-          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$VER" || echo -e "\nNo existing tag found or an error occurred."
+          gh release upload "$DRAFT" "staging/fwts-live-$TAG.img.vtoy.xz" --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$DRAFT" staging/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
 
-      - name: Decide Whether This Is the Latest Release
-        # Only the highest version is marked "Latest" (the README links to releases/latest). The
-        # versions of this whole run are included, so parallel jobs agree on which one it is, and
-        # rebuilding an older version later does not take the mark away from the newest one.
-        id: latest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VER: ${{ matrix.tag }}
-          RUN_VERSIONS: ${{ needs.setup-tags.outputs.tags }}
+  # Job 3: Publish the drafts one by one in version order, so the releases (ids, tags and publish
+  # times) are always in version order no matter which build finished first.
+  publish:
+    name: 3. Publish Releases
+    needs: [setup-tags, build]
+    if: always() && needs.setup-tags.result == 'success' && needs.setup-tags.outputs.tags != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSIONS: ${{ needs.setup-tags.outputs.tags }}
+      RUN_ID: ${{ github.run_id }}
+    steps:
+      - name: Publish Drafts in Version Order
         run: |
-          NEWEST=$( { gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName'
-                      echo "$RUN_VERSIONS" | jq -r '.[]'; } |
-                    grep -E '^[0-9]{2}\.[0-9]{2}\.[0-9]{2}$' | sort -V | tail -n 1)
-          echo "Newest version: $NEWEST"
-          if [ "$NEWEST" = "$VER" ]; then echo "make_latest=true" >> "$GITHUB_OUTPUT"
-          else echo "make_latest=false" >> "$GITHUB_OUTPUT"; fi
+          R=(--repo "$GITHUB_REPOSITORY")
+          FAILED=() PUBLISHED=()
+          for VER in $(echo "$VERSIONS" | jq -r '.[]' | sort -V); do
+            DRAFT="build-$RUN_ID-$VER"
+            ASSETS=$(gh release view "$DRAFT" "${R[@]}" --json assets --jq '.assets[].name' 2>/dev/null || true)
+            if ! grep -qx 'SHA256SUMS.txt' <<<"$ASSETS"; then
+              echo "::error::$VER: build failed or was cancelled, not released (an existing $VER release is kept)"
+              gh release delete "$DRAFT" --yes "${R[@]}" 2>/dev/null || true
+              FAILED+=("$VER"); continue
+            fi
+            echo "::group::$VER"
+            # replace an existing release with the same tag
+            gh release delete "$VER" --yes "${R[@]}" || echo "No existing release $VER."
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$VER" || echo "No existing tag $VER."
+            gh release edit "$DRAFT" --tag "$VER" --draft=false --latest=false "${R[@]}"
+            echo "::endgroup::"
+            PUBLISHED+=("$VER")
+          done
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ matrix.tag }}
-          name: fwts-live ${{ matrix.tag }}
-          make_latest: ${{ steps.latest.outputs.make_latest }}
-          body: |
-            ### fwts-live `${{ matrix.tag }}` (Ventoy vtoyboot image, x86_64)
+          # Only the highest version is marked "Latest" (the README links to releases/latest), so
+          # rebuilding an older version does not take the mark away from the newest one.
+          if [ ${#PUBLISHED[@]} -gt 0 ]; then
+            NEWEST=$(gh release list "${R[@]}" --limit 200 --exclude-drafts --json tagName --jq '.[].tagName' |
+                     grep -E '^[0-9]{2}\.[0-9]{2}\.[0-9]{2}$' | sort -V | tail -n 1)
+            echo "Latest: $NEWEST"
+            gh release edit "$NEWEST" --latest "${R[@]}"
+          fi
+          echo "Published: ${PUBLISHED[*]:-none}"
+          [ ${#FAILED[@]} -eq 0 ] || { echo "::error::Not released: ${FAILED[*]}"; exit 1; }
 
-            Built from [fwts/fwts-live ${{ env.TAG }}](https://github.com/fwts/fwts-live/releases/tag/${{ env.TAG }}) with [vtoyboot 1.0.36](https://github.com/ventoy/vtoyboot/releases/tag/v1.0.36).
-            Only the EFI System Partition is changed; the rest of the image is the official release.
 
-            **Usage**
-            1. Decompress: `xz -d fwts-live-${{ env.TAG }}.img.vtoy.xz` (or 7-Zip on Windows).
-            2. Copy `fwts-live-${{ env.TAG }}.img.vtoy` to the Ventoy USB. The extension must stay `.vtoy`.
-            3. UEFI boot with Secure Boot off, pick the file in Ventoy, then **Firmware Test Suite**.
-
-            **Added by this build**
-            - Kernel console `console=ttyS0,115200n8 console=tty0`.
-            - Root autologin shell (115200 8N1) on every serial port with a real UART (ttyS0, ttyS4, ...).
-
-            **Assets**
-            - `fwts-live-${{ env.TAG }}.img.vtoy.xz`: the image, xz-compressed (GitHub assets are limited to 2 GiB).
-            - `SHA256SUMS.txt`: SHA256 of the decompressed `.img.vtoy` and of the `.xz`.
-          files: |
-            staging/fwts-live-${{ env.TAG }}.img.vtoy.xz
-            staging/SHA256SUMS.txt
