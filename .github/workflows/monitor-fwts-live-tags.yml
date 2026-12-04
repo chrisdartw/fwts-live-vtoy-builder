@@ -1,12 +1,9 @@
 name: Monitor fwts-live Release Tags
-# Force all JavaScript actions to run on Node.js 24 (temporary measure until all actions support it)
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 on:
   schedule:
-    # Executes at 18:00 UTC on Friday (2:00 AM UTC+8 on Saturday)
-    - cron: '0 18 * * 5'
+    # Executes at 19:00 UTC on Friday (3:10 AM UTC+8 on Saturday)
+    - cron: '10 18 * * 5'
   workflow_dispatch:
 
 permissions:
