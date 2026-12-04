@@ -107,7 +107,9 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Update record file
-        run: echo -n "${{ needs.check-for-new-tag.outputs.new_tag }}" > last_processed_fwts_live_tag.txt
+        env:
+          NEW_TAG: ${{ needs.check-for-new-tag.outputs.new_tag }}
+        run: printf '%s' "$NEW_TAG" > last_processed_fwts_live_tag.txt
 
       - name: Commit and push updated record file
         uses: stefanzweifel/git-auto-commit-action@v7
