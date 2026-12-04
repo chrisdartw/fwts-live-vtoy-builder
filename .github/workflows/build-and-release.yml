@@ -9,7 +9,7 @@ on:
       tags:
         description: 'Comma-separated fwts-live versions, 26.07.00 or later (e.g., 26.09.00,26.11.00; the upstream -x86_64 suffix is optional)'
         required: true
-        default: '26.11.00'
+        default: '26.07.01,26.09.00'
       smoke_test:
         description: 'Boot each image in QEMU and check serial autologin before releasing'
         type: boolean
@@ -45,11 +45,16 @@ jobs:
           echo "Processing tags: ${TAGS_INPUT}"
           tags_json=$(echo "${TAGS_INPUT}" | jq -R -c 'split(",") | map(gsub("^\\s+|\\s+$"; "") | sub("-x86_64$"; "")) | map(select(length > 0)) | unique')
           echo "Versions: ${tags_json}"
-          # only NN.NN.NN goes on: the versions end up in draft names, job names, paths and URLs
-          BAD=$(echo "$tags_json" | jq -r '.[] | select(test("^[0-9]{2}\\.[0-9]{2}\\.[0-9]{2}$") | not)')
-          if [ -n "$BAD" ]; then
-            echo "::error::bad version(s), expected e.g. 26.11.00: $(echo "$BAD" | tr '\n' ' ')"; exit 1
-          fi
+          # Only NN.NN.NN goes on (the versions end up in draft names, job names, paths and URLs),
+          # and only 26.07.00+: older images use initramfs-tools and boot as the plain .img with Ventoy.
+          for v in $(echo "$tags_json" | jq -r '.[]'); do
+            if ! [[ "$v" =~ ^([0-9]{2})\.([0-9]{2})\.[0-9]{2}$ ]]; then
+              echo "::error::bad version '$v' (expected e.g. 26.11.00)"; exit 1
+            fi
+            if (( 10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]} < 2607 )); then
+              echo "::error::$v is older than 26.07.00 (initramfs-tools): boot the plain .img with Ventoy instead"; exit 1
+            fi
+          done
           echo "tags=${tags_json}" >> "$GITHUB_OUTPUT"
 
       - name: Create Draft Releases in Version Order
@@ -137,25 +142,11 @@ jobs:
           done
           echo "::error::apt-get failed 3 times"; exit 1
 
-      - name: Check Tag
-        env:
-          VER: ${{ matrix.tag }}                 # via env, never ${{ }} inside the script (injection)
-        run: |
-          # 26.07.00+ uses dracut; older images use initramfs-tools and boot from the plain .img with Ventoy
-          if ! [[ "$TAG" =~ ^([0-9]{2})\.([0-9]{2})\.([0-9]{2})-x86_64$ ]]; then
-            echo "::error::bad version '$VER' (expected e.g. 26.11.00)"; exit 1
-          fi
-          if (( 10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]} < 2607 )); then
-            echo "::error::$TAG is older than 26.07.00 (initramfs-tools): boot the plain .img with Ventoy instead"; exit 1
-          fi
-
       - name: Download and Verify fwts-live
         run: |
           mkdir -p work
           IMG="fwts-live-$TAG.img"
-          if [ ! -f "work/$IMG.xz" ]; then
-            curl -fL --retry 3 -o "work/$IMG.xz" "https://github.com/fwts/fwts-live/releases/download/$TAG/$IMG.xz"
-          fi
+          curl -fL --retry 3 -o "work/$IMG.xz" "https://github.com/fwts/fwts-live/releases/download/$TAG/$IMG.xz"
           EXPECTED=$(curl -fsSL --retry 3 https://raw.githubusercontent.com/fwts/fwts-live/master/SHA256SUM.txt |
                      awk -v f="$IMG.xz" '$2 == f { print $1 }')
           if [ -z "$EXPECTED" ]; then
@@ -265,37 +256,29 @@ jobs:
           echo "::group::Patch ESP"
           dd if="$IMG" of=esp.bin bs=4M iflag=skip_bytes,count_bytes \
              skip=$(( ESP_S * 512 )) count=$(( ESP_N * 512 )) status=none
-          mcopy -n -i esp.bin ::/EFI/UBUNTU/GRUB.CFG grub.cfg
-          python3 - grub.cfg <<'PY'
-          import os, sys
-          p = sys.argv[1]
-          cfg = open(p, newline='').read()
-          if 'vtoyrd.img' in cfg:
-              sys.exit('::error::grub.cfg already patched')
-          old_root = "    set root='hd0,gpt4'\n"
-          # under Ventoy the emulated disk is not necessarily hd0: take the disk from $prefix
-          new_root = old_root + ("    if regexp --set=1:vtdisk '^\\(([^,]+),' \"$prefix\"; "
-                                 "then set root=\"${vtdisk},gpt4\"; fi\n")
-          old_rd = 'initrd  /boot/initrd.img\n'
-          new_rd = 'initrd  /boot/initrd.img ${prefix}/vtoyrd.img\n'
-          old_con = ' ro console=tty1 console=ttyS0 quiet'
-          # the splash background and font have hd0 hard-coded too ("disk 'hd0,gpt4' not found"
-          # and no background under Ventoy): same fix, at the top level
-          old_bg = ('background_image (hd0,gpt4)/etc/splash.png\n'
-                    'loadfont (hd0,gpt4)/usr/share/grub/unicode.pf2\n')
-          new_bg = ("set vtroot='hd0,gpt4'\n"
-                    "if regexp --set=1:vtdisk '^\\(([^,]+),' \"$prefix\"; then set vtroot=\"${vtdisk},gpt4\"; fi\n"
-                    + old_bg.replace('(hd0,gpt4)', '(${vtroot})'))
-          if (cfg.count(old_root) != 2 or cfg.count(old_rd) != 2 or cfg.count(old_con) != 1
-                  or cfg.count(old_bg) != 1 or cfg.count('(hd0,gpt4)') != 2):
-              sys.exit('::error::unexpected grub.cfg layout')
-          cfg = cfg.replace(old_root, new_root).replace(old_rd, new_rd).replace(old_bg, new_bg)
-          # first entry: serial console at 115200 (no baud = 9600), screen last so /dev/console,
-          # systemd status and the emergency shell stay on the monitor
-          cfg = cfg.replace(old_con, f" ro {os.environ['KERNEL_CONSOLE']} quiet")
-          open(p, 'w', newline='').write(cfg)
-          PY
-          grep -nE 'vtdisk|vtoyrd|console=' grub.cfg
+          mcopy -n -i esp.bin ::/EFI/UBUNTU/GRUB.CFG grub.orig
+          grep -q vtoyrd grub.orig && { echo "::error::grub.cfg already patched"; exit 1; }
+          # - Under Ventoy the image is not necessarily hd0 ("disk 'hd0,gpt4' not found", no splash):
+          #   take the disk from $prefix once at the top, and use it for the root of both entries and
+          #   for the splash background and font.
+          # - vtoyrd.img goes right after the stock initrd.
+          # - First entry: serial console at 115200 (no baud = 9600), screen last so /dev/console,
+          #   systemd status and the emergency shell stay on the monitor.
+          {
+            cat <<'GRUB'
+          set vtroot='hd0,gpt4'
+          if regexp --set=1:vtdisk '^\(([^,]+),' "$prefix"; then set vtroot="${vtdisk},gpt4"; fi
+          GRUB
+            sed -e "s/set root='hd0,gpt4'/set root=\"\${vtroot}\"/" \
+                -e 's/(hd0,gpt4)/(${vtroot})/' \
+                -e 's|^\( *initrd  */boot/initrd\.img\)$|\1 ${prefix}/vtoyrd.img|' \
+                -e "s| ro console=tty1 console=ttyS0 quiet| ro $KERNEL_CONSOLE quiet|" grub.orig
+          } > grub.cfg
+          diff grub.orig grub.cfg || true
+          # hd0 left only in the default above; both initrd lines; the first entry's console
+          [ "$(grep -c hd0 grub.cfg)" = 1 ] && [ "$(grep -c 'vtoyrd\.img$' grub.cfg)" = 2 ] &&
+            [ "$(grep -cF " ro $KERNEL_CONSOLE quiet" grub.cfg)" = 1 ] ||
+            { echo "::error::unexpected grub.cfg layout"; exit 1; }
           mcopy -o -i esp.bin grub.cfg ::/EFI/UBUNTU/GRUB.CFG
           mcopy -i esp.bin vtoyrd.img ::/EFI/UBUNTU/VTOYRD.IMG
           mdir -i esp.bin ::/EFI/UBUNTU
@@ -303,7 +286,7 @@ jobs:
 
           mv "$IMG" "$OUT"
           dd if=esp.bin of="$OUT" bs=4M oflag=seek_bytes seek=$(( ESP_S * 512 )) conv=notrunc status=none
-          rm -rf esp.bin grub.cfg rd
+          rm -rf esp.bin grub.orig grub.cfg rd
           echo "::endgroup::"
           ls -l "$OUT"
 
@@ -318,119 +301,61 @@ jobs:
       - name: Smoke Test in QEMU
         # Boots through the image's own GRUB (QEMU cannot emulate Ventoy), so this checks the patched
         # grub.cfg + vtoyrd.img + serial autologin; Ventoy's disk mapping still needs real hardware.
+        # Two serial ports (ttyS0, ttyS1) through FIFOs; ttyS2 exists but has no UART behind it.
         if: env.SMOKE_TEST == 'true'
         run: |
-          python3 - "work/fwts-live-$TAG.img.vtoy" smoke-logs <<'PY'
-          import os, re, shutil, socket, subprocess, sys, tempfile, time
+          IMAGE="$PWD/work/fwts-live-$TAG.img.vtoy" LOGS="$PWD/smoke-logs"
+          mkdir -p "$LOGS"; cd "$(mktemp -d)"
+          if [ -w /dev/kvm ]; then ACCEL='-accel kvm -cpu host' T=180; else ACCEL='-accel tcg -cpu max' T=1200; fi
+          echo "$ACCEL, boot timeout ${T}s"
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
+          for p in ttyS0 ttyS1; do mkfifo $p.in $p.out; cat $p.out > $p.raw & done
+          qemu-system-x86_64 -m 4096 -smp 2 -machine q35 $ACCEL -display none -monitor none \
+            -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+            -drive if=pflash,format=raw,file=vars.fd \
+            -drive "file=$IMAGE,format=raw,if=virtio,snapshot=on" \
+            -chardev pipe,id=s0,path=ttyS0 -serial chardev:s0 \
+            -chardev pipe,id=s1,path=ttyS1 -serial chardev:s1 &
+          QEMU=$!
+          log() {         # the port's output without CR and escape sequences (CSI, OSC/DCS, ESC 7/8/=/>)
+            sed -e 's/\x1b\[[0-9;?!=]*[A-Za-z]//g' -e 's/\x1b[]P][^\x07\x1b]*\(\x07\|\x1b\\\)//g' \
+                -e 's/\x1b[78=>]//g' -e 's/\r//g' $1.raw
+          }
+          trap 'kill $QEMU 2>/dev/null || true; for p in ttyS0 ttyS1; do log $p > "$LOGS/$p.log"; done' EXIT
+          wait_for() {    # <port> <regex>: wait until a line of the port's output matches
+            for _ in $(seq $T); do
+              grep -qE "$2" <(log $1) && return 0
+              kill -0 $QEMU 2>/dev/null || { echo "::error::QEMU exited"; return 1; }
+              sleep 1
+            done
+            echo "::error::'$2' not seen on $1 within ${T}s"; return 1
+          }
+          wait_for ttyS0 'root@ubuntu:~# ' || exit 1     # (set -e ignores a failure inside && lists)
+          wait_for ttyS1 'root@ubuntu:~# ' || exit 1
+          echo "booted to root autologin on ttyS0 and ttyS1 in ${SECONDS}s"
 
-          image, log_dir = sys.argv[1], sys.argv[2]
-          ANSI = re.compile(rb'\x1b(\[[0-9;?!=]*[A-Za-z]|\][^\x1b\x07]*(\x1b\\|\x07)|P[^\x1b]*\x1b\\|[78])')
-          PROMPT = b'root@ubuntu:~# '
-          clean = lambda b: ANSI.sub(b'', b).decode('utf-8', 'replace')
-
-          def free_port():
-              with socket.socket() as s:
-                  s.bind(('127.0.0.1', 0))
-                  return s.getsockname()[1]
-
-          class Serial:
-              def __init__(self, port):
-                  for _ in range(100):
-                      try:
-                          self.s = socket.create_connection(('127.0.0.1', port)); break
-                      except OSError:
-                          time.sleep(0.2)
-                  else:
-                      raise RuntimeError(f'cannot connect to QEMU serial on port {port}')
-                  self.s.settimeout(0.2); self.buf = b''
-              def pump(self):
-                  try:
-                      self.buf += self.s.recv(65536)
-                  except socket.timeout:
-                      pass
-              def run(self, cmd, timeout=30):
-                  """Run a command in the shell, return its output.
-                  The markers are split by quotes in the typed line ("__B""EG...") so that the echo of the
-                  command line (the tty echoes it once, and readline redraws it when the prompt arrives late)
-                  never matches: only the output of `echo` contains the joined __BEG... / __END... strings."""
-                  n = time.monotonic_ns()
-                  beg, end = f'__BEG{n}__', f'__END{n}__'
-                  start = len(self.buf)
-                  self.s.sendall(f'echo "__B""EG{n}__"; {cmd}; echo "__E""ND{n}__"\n'.encode())
-                  t = time.time()
-                  while time.time() - t < timeout:
-                      self.pump()
-                      out = clean(self.buf[start:])
-                      if beg in out and end in out.split(beg, 1)[1]:
-                          return out.split(beg, 1)[1].split(end, 1)[0].strip()
-                  raise RuntimeError(f'timeout running {cmd!r}')
-
-          kvm = os.access('/dev/kvm', os.R_OK | os.W_OK)
-          timeout = 180 if kvm else 1200
-          print(f'accel: {"kvm" if kvm else "tcg"}, boot timeout {timeout}s', flush=True)
-          tmp = tempfile.mkdtemp()
-          shutil.copyfile('/usr/share/OVMF/OVMF_VARS_4M.fd', f'{tmp}/vars.fd')
-          ports = [free_port() for _ in range(2)]      # ttyS0, ttyS1; ttyS2 has no UART behind it
-          cmd = ['qemu-system-x86_64', '-m', '4096', '-smp', '2', '-machine', 'q35',
-                 '-accel', 'kvm' if kvm else 'tcg', '-cpu', 'host' if kvm else 'max',
-                 '-drive', 'if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd',
-                 '-drive', f'if=pflash,format=raw,file={tmp}/vars.fd',
-                 '-drive', f'file={os.path.abspath(image)},format=raw,if=virtio,snapshot=on',
-                 '-display', 'none', '-monitor', 'none']
-          for i, p in enumerate(ports):
-              cmd += ['-chardev', f'socket,id=s{i},host=127.0.0.1,port={p},server=on,wait=off',
-                      '-serial', f'chardev:s{i}']
-          qemu = subprocess.Popen(cmd)
-          ser, failures = [], []
-          try:
-              ser = [Serial(p) for p in ports]
-              t = time.time()
-              while time.time() - t < timeout:
-                  if qemu.poll() is not None:
-                      raise RuntimeError(f'QEMU exited with {qemu.returncode}')
-                  for s in ser:
-                      s.pump()
-                  if all(PROMPT in s.buf for s in ser):
-                      break
-              else:
-                  raise RuntimeError(f'no root autologin prompt on ttyS0 and ttyS1 within {timeout}s')
-              print(f'booted to root autologin on ttyS0 and ttyS1 in {int(time.time() - t)}s', flush=True)
-
-              def check(name, ok, detail=''):
-                  print(f'[{"PASS" if ok else "FAIL"}] {name}' + (f': {detail}' if detail else ''))
-                  if not ok:
-                      failures.append(name)
-              s0, s1 = ser
-              check('ttyS0 shell is root', s0.run('id -u') == '0')
-              check('ttyS1 shell is root', s1.run('id -u') == '0')
-              tty = s1.run('tty')
-              check('ttyS1 shell is on /dev/ttyS1', tty == '/dev/ttyS1', tty)
-              cmdline = s1.run('cat /proc/cmdline')
-              check('kernel console= arguments', os.environ['KERNEL_CONSOLE'] in cmdline, cmdline)
-              states = s1.run('systemctl is-active serial-getty@ttyS0 serial-getty@ttyS1 serial-getty@ttyS2').split()
-              check('getty on ttyS0/ttyS1 only', states == ['active', 'active', 'inactive'], ' '.join(states))
-              files = s1.run('ls /run/udev/rules.d/90-serial-getty.rules '
-                             '/run/systemd/system/serial-getty@.service.d/autologin.conf')
-              check('pre-pivot hook wrote /run files', 'No such file' not in files, files.replace('\n', ' '))
-              root = s1.run('findmnt -no SOURCE,FSTYPE /')
-              check('root fs is the writable partition', root.startswith('/dev/') and 'ext4' in root, root)
-              s1.s.sendall(b'systemctl poweroff\n')     # the shell dies with it: no output to wait for
-          except RuntimeError as e:
-              failures.append(str(e)); print(f'::error::{e}')
-          finally:
-              os.makedirs(log_dir, exist_ok=True)
-              for i, s in enumerate(ser):
-                  with open(f'{log_dir}/ttyS{i}.log', 'w') as f:
-                      f.write(clean(s.buf))
-              try:
-                  qemu.wait(30)
-              except subprocess.TimeoutExpired:
-                  qemu.kill()
-              shutil.rmtree(tmp, ignore_errors=True)
-          if failures:
-              sys.exit(f'smoke test failed: {"; ".join(failures)}')
-          print('smoke test passed')
-          PY
+          # Each command prints "name=value": the echo of the typed line never matches a whole
+          # expected line ($(...) and "o""k" are only expanded in the output).
+          echo 'echo "uid0=$(id -u)"' > ttyS0.in
+          echo 'echo "uid=$(id -u) tty=$(tty)"; echo "cmdline=$(cat /proc/cmdline)";' \
+               'echo "getty=$(systemctl is-active serial-getty@ttyS{0,1,2} | paste -sd,)";' \
+               'test -f /run/udev/rules.d/90-serial-getty.rules &&' \
+               'test -f /run/systemd/system/serial-getty@.service.d/autologin.conf && echo "hook=o""k";' \
+               'echo "root=$(findmnt -no SOURCE,FSTYPE /)"; echo "do""ne"' > ttyS1.in
+          wait_for ttyS1 '^done$' || exit 1
+          wait_for ttyS0 '^uid0=' || exit 1
+          OUT=$(log ttyS0; log ttyS1) FAIL=0
+          check() { if grep -qE "$2" <<<"$OUT"; then echo "[PASS] $1"; else echo "[FAIL] $1"; FAIL=1; fi; }
+          check 'ttyS0 shell is root'                '^uid0=0$'
+          check 'ttyS1 shell is root on /dev/ttyS1'  '^uid=0 tty=/dev/ttyS1$'
+          check 'kernel console= arguments'          "^cmdline=.* $KERNEL_CONSOLE( |$)"
+          check 'getty on ttyS0/ttyS1 only'          '^getty=active,active,inactive$'
+          check 'pre-pivot hook wrote /run files'    '^hook=ok$'
+          check 'root fs is the writable partition'  '^root=/dev/[^ ]+ +ext4$'
+          grep -E '^(uid0?|cmdline|getty|hook|root)=' <<<"$OUT"
+          echo 'systemctl poweroff' > ttyS1.in
+          timeout 60 tail --pid=$QEMU -f /dev/null || true
+          exit $FAIL
 
       - name: Upload Smoke Test Logs
         if: always() && env.SMOKE_TEST == 'true'
