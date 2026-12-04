@@ -2,8 +2,8 @@ name: Monitor fwts-live Release Tags
 
 on:
   schedule:
-    # Executes at 19:00 UTC on Friday (3:10 AM UTC+8 on Saturday)
-    - cron: '10 18 * * 5'
+    # Executes at 19:10 UTC on Friday (3:10 AM UTC+8 on Saturday)
+    - cron: '10 19 * * 5'
   workflow_dispatch:
 
 permissions:
